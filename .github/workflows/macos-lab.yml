@@ -51,11 +51,13 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
@@ -197,9 +199,67 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          brew install dtc mtools bison unifdef blacktop/tap/ipsw
+          # NativeMetal's mesa fallback needs glslangValidator. The Khronos
+          # universal release is a prebuilt binary; do not build it with brew.
+          GLSLANG_TARBALL="$RUNNER_TEMP/glslang-16.7.0-macos-universal-release.tar.gz"
+          GLSLANG_DIR="$RUNNER_TEMP/glslang-16.7.0"
+          curl -fsSL --retry 5 --retry-delay 3 -o "$GLSLANG_TARBALL" \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz"
+          rm -rf "$GLSLANG_DIR"
+          mkdir -p "$GLSLANG_DIR"
+          tar -xzf "$GLSLANG_TARBALL" -C "$GLSLANG_DIR"
+          chmod +x "$GLSLANG_DIR/bin/glslang" "$GLSLANG_DIR/bin/glslangValidator"
+          echo "$GLSLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$GLSLANG_DIR/bin/glslangValidator" --version
+          LLVM_PREFIX=""
+          LLVM_MAJOR=""
+          for cand in /usr/local/opt/llvm@*/ /opt/homebrew/opt/llvm@*/; do
+            cand=${cand%/}
+            if [ -x "$cand/bin/clang" ] && [ -x "$cand/bin/llvm-objcopy" ] && [ -x "$cand/bin/llvm-nm" ] && [ -x "$cand/bin/llvm-objdump" ] && [ -x "$cand/bin/llvm-rc" ] && [ -x "$cand/bin/llvm-lib" ]; then
+              LLVM_PREFIX="$cand"
+              LLVM_MAJOR=${cand##*llvm@}
+              break
+            fi
+          done
+          if [ -z "$LLVM_PREFIX" ]; then
+            echo "No usable Homebrew LLVM found. Installed LLVM formulae:" >&2
+            brew list --versions | grep -i llvm >&2 || true
+            exit 1
+          fi
+          # LLVM >= 19 ships LLD in a separate versioned formula (lld@20 / lld@22).
+          LLD_PREFIX=""
+          for cand in "/usr/local/opt/lld@$LLVM_MAJOR" "/opt/homebrew/opt/lld@$LLVM_MAJOR" /usr/local/opt/lld /opt/homebrew/opt/lld; do
+            if [ -x "$cand/bin/lld-link" ]; then
+              LLD_PREFIX="$cand"
+              break
+            fi
+          done
+          if [ -z "$LLD_PREFIX" ]; then
+            echo "lld-link not found; installing lld@$LLVM_MAJOR"
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --ignore-dependencies "lld@$LLVM_MAJOR" || true
+            for cand in "/usr/local/opt/lld@$LLVM_MAJOR" "/opt/homebrew/opt/lld@$LLVM_MAJOR" /usr/local/opt/lld /opt/homebrew/opt/lld; do
+              if [ -x "$cand/bin/lld-link" ]; then
+                LLD_PREFIX="$cand"
+                break
+              fi
+            done
+          fi
+          if [ -z "$LLD_PREFIX" ]; then
+            echo "No usable lld-link found. Installed LLVM/LLD formulae:" >&2
+            brew list --versions | grep -Ei 'llvm|lld' >&2 || true
+            exit 1
+          fi
+          echo "Using LLVM_PREFIX=$LLVM_PREFIX LLD_PREFIX=$LLD_PREFIX"
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "LLD_PREFIX=$LLD_PREFIX" >> "$GITHUB_ENV"
+          # Upstream scripts call `brew --prefix llvm` or hardcode /opt/homebrew/opt/llvm
+          # and /usr/local/opt/llvm; map the unversioned opt links to the kegs we detected.
+          ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+          ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
+          sudo mkdir -p /opt/homebrew/opt 2>/dev/null || true
+          sudo ln -sfn "$LLVM_PREFIX" /opt/homebrew/opt/llvm 2>/dev/null || true
+          sudo ln -sfn "$LLD_PREFIX" /opt/homebrew/opt/lld 2>/dev/null || true
           BISON_PREFIX=$(brew --prefix bison)
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
@@ -212,6 +272,18 @@ jobs:
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          # Expose LLVM binutils (never clang) on PATH for scripts that use shutil.which.
+          mkdir -p "$HOME/.local/bin"
+          for name in llvm-objcopy llvm-objdump llvm-nm llvm-as llvm-dis llvm-readobj llvm-strip llvm-ar llvm-ranlib llvm-dwarfdump llvm-otool llvm-lipo llvm-size llvm-lib llvm-rc; do
+            if [ -x "$LLVM_PREFIX/bin/$name" ]; then
+              ln -sf "$LLVM_PREFIX/bin/$name" "$HOME/.local/bin/$name"
+            fi
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$HOME/.local/bin/lld-link"
+          if [ -x "$LLD_PREFIX/bin/lld" ]; then
+            ln -sf "$LLD_PREFIX/bin/lld" "$HOME/.local/bin/lld"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
